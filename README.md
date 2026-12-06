@@ -20,7 +20,7 @@ Reticulum is a cryptography-based networking stack for building local and wide-a
 - **Identity & addressing** — Curve25519 keypairs (X25519 + Ed25519), destination/name hashing, and Keychain-backed key storage.
 - **Cryptography** — `Token` AEAD (AES-128-CBC + HKDF + HMAC-SHA256), Ed25519 sign/verify, and truncated-hash addressing, all built on Apple's CryptoKit.
 - **Packets** — Full packet header encode/decode matching the RNS wire format (MTU 500, MDU 464).
-- **Announces** — Create, sign, and validate announces (with ratchet support), replay protection, and per-interface rate limiting.
+- **Announces** — Create, sign, and validate announces; **inbound ratchet** parse/store for opportunistic encrypt; optional ratchet emit via `Transport.setEmitRatchetAnnounces` (default off). Replay protection and per-interface rate limiting.
 - **Transport** — A central `actor` that wires interfaces to announce handling, maintains the routing table, services path requests, and manages links.
 - **Links** — Forward-secret encrypted channels via a 3-packet ECDH handshake; ephemeral keys are discarded the moment the shared secret is derived.
 - **Interfaces** — Pluggable transport via the `NetworkInterface` protocol:

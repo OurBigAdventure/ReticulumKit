@@ -1,3 +1,4 @@
+#if canImport(Network)
 // SPDX-License-Identifier: MIT
 // AutoInterfaceTests.swift — AutoInterface multicast address derivation, discovery token, and peer management tests
 
@@ -111,6 +112,23 @@ struct AutoInterfaceTests {
         #expect(count == 128)
     }
 
+    @Test("discoveryToken matches Python fixture for fixed group and address")
+    func discoveryTokenPythonFixture() throws {
+        let url = Bundle.module.url(
+            forResource: "reticulum_vectors",
+            withExtension: "json",
+            subdirectory: "Fixtures"
+        )!
+        let raw = try Data(contentsOf: url)
+        let json = try JSONSerialization.jsonObject(with: raw) as! [String: Any]
+        let discovery = json["discovery_token"] as! [String: Any]
+        let groupId = discovery["group_id"] as! String
+        let address = discovery["address"] as! String
+        let expectedHex = (discovery["token_hex"] as! String).lowercased()
+        let token = AutoInterface.discoveryToken(groupId: groupId, address: address)
+        #expect(token.hexEncodedString == expectedHex)
+    }
+
     // MARK: - Interface Properties
 
     @Test("interfaceId is 'AutoInterface'")
@@ -132,3 +150,5 @@ struct AutoInterfaceTests {
         #expect(online == false)
     }
 }
+
+#endif

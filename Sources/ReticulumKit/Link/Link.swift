@@ -11,7 +11,7 @@
 // SECURITY: HMAC verification via Token.decrypt() catches any modification to encrypted link traffic.
 
 import Foundation
-import CryptoKit
+import Crypto
 import MessagePack
 
 public actor Link {
@@ -52,6 +52,24 @@ public actor Link {
     private var lastActivityAt: Date = Date()
     private var keepaliveInterval: TimeInterval = LinkConstants.defaultKeepalive
     public private(set) var teardownReason: TeardownReason?
+    /// Responder: identity learned from an incoming `linkIdentify` packet.
+    public private(set) var remoteIdentity: Identity?
+
+    /// Outgoing resources keyed by 32-byte resource hash.
+    private var outgoingResources: [Data: Resource] = [:]
+    /// Incoming resources keyed by 32-byte resource hash.
+    private var incomingResources: [Data: Resource] = [:]
+
+    /// In-progress multi-segment resource receive (Python split Resource), keyed by original hash.
+    private struct SplitResourceAssembly {
+        var accumulated: Data
+        var totalSegments: Int
+        var nextExpectedSegment: Int
+    }
+
+    private var splitResourceAssemblies: [Data: SplitResourceAssembly] = [:]
+    /// Optional Channel for `PacketContext.channel` frames.
+    public private(set) var channel: Channel?
 
     /// Test-accessible property: true if ephemeral private key is still held.
     public var hasEphemeralKey: Bool {
@@ -661,15 +679,7 @@ public actor Link {
 
     // MARK: - Identify
 
-    /// Create an identify packet containing this node's identity hash.
-    ///
-    /// Used by LXMF propagation clients to identify themselves to a propagation node
-    /// after link establishment. The identity hash is encrypted with the link Token
-    /// and sent as a link-addressed data packet with `.linkIdentify` context.
-    ///
-    /// - Parameter identity: The identity whose hash to send.
-    /// - Returns: A packet ready to send via Transport.sendPacket.
-    /// - Throws: If the link is not active or has no Token.
+    /// Identify to the peer (Python `Link.identify`): Ed25519 public key + signature over link_id.
     public func identify(identity: Identity) throws -> Packet {
         guard status == .active else {
             throw ReticulumError.linkInvalidState("identify requires .active, got \(status)")
@@ -678,7 +688,10 @@ public actor Link {
             throw ReticulumError.linkNoToken
         }
 
-        let encrypted = try token.encrypt(identity.hash.data)
+        let signedData = linkId.data + identity.signingPublicKey.rawRepresentation
+        let signature = try identity.sign(signedData)
+        let proofData = identity.signingPublicKey.rawRepresentation + signature
+        let encrypted = try token.encrypt(proofData)
 
         let header = PacketHeader(
             headerType: .type1,
@@ -693,6 +706,114 @@ public actor Link {
             context: .linkIdentify,
             data: encrypted
         )
+    }
+
+    /// Parse and verify an incoming identify packet; returns the peer signing public key.
+    public func verifiedIdentifyPublicKey(from packet: Packet) async throws -> Data? {
+        guard side == .responder, status == .active else { return nil }
+        let decrypted = try decrypt(packet.data)
+        guard decrypted.count >= 96 else { return nil }
+        let pubKey = Data(decrypted.prefix(32))
+        let signature = Data(decrypted.dropFirst(32).prefix(64))
+        let signingKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubKey)
+        let signed = linkId.data + pubKey
+        guard signingKey.isValidSignature(signature, for: signed) else { return nil }
+        return pubKey
+    }
+
+    /// Attach a resolved peer identity after identify (Python `Link.handle_identify`).
+    public func setRemoteIdentity(_ identity: Identity?) {
+        remoteIdentity = identity
+    }
+
+    /// Process peer identify on the responder (Python `Link.handle_identify`).
+    public func handleIncomingIdentify(_ packet: Packet, lookupIdentity: (Data) async -> Identity?) async throws {
+        guard let pubKey = try await verifiedIdentifyPublicKey(from: packet) else { return }
+        remoteIdentity = await lookupIdentity(pubKey)
+    }
+
+    // MARK: - Resources / Channel
+
+    /// Register an outgoing resource on this link.
+    public func registerOutgoingResource(_ resource: Resource) async {
+        let hash = await resource.hash
+        outgoingResources[hash] = resource
+    }
+
+    /// Register an incoming resource on this link.
+    public func registerIncomingResource(_ resource: Resource) async {
+        let hash = await resource.hash
+        incomingResources[hash] = resource
+    }
+
+    /// Look up an outgoing resource by hash.
+    public func outgoingResource(hash: Data) -> Resource? {
+        outgoingResources[hash]
+    }
+
+    /// Look up an incoming resource by hash.
+    public func incomingResource(hash: Data) -> Resource? {
+        incomingResources[hash]
+    }
+
+    /// Incoming resources currently transferring.
+    public func incomingResourceList() -> [Resource] {
+        Array(incomingResources.values)
+    }
+
+    /// Attach a Channel used for `PacketContext.channel` frames.
+    public func attachChannel(_ channel: Channel) {
+        self.channel = channel
+    }
+
+    /// Remove a finished resource.
+    public func removeResource(hash: Data, outgoing: Bool) {
+        if outgoing {
+            outgoingResources.removeValue(forKey: hash)
+        } else {
+            incomingResources.removeValue(forKey: hash)
+        }
+    }
+
+    /// True when a size-split resource ADV is the next expected segment.
+    func isExpectingSplitSegment(originalHash: Data, segmentIndex: Int) -> Bool {
+        guard segmentIndex > 1, let state = splitResourceAssemblies[originalHash] else { return false }
+        return state.nextExpectedSegment == segmentIndex
+    }
+
+    /// Store a completed split segment and advance the expected segment index.
+    func storeSplitSegment(originalHash: Data, segmentIndex: Int, data: Data, totalSegments: Int) {
+        if segmentIndex == 1 {
+            splitResourceAssemblies[originalHash] = SplitResourceAssembly(
+                accumulated: data,
+                totalSegments: totalSegments,
+                nextExpectedSegment: 2
+            )
+            return
+        }
+        guard var state = splitResourceAssemblies[originalHash],
+              state.nextExpectedSegment == segmentIndex,
+              segmentIndex < totalSegments else { return }
+        state.accumulated.append(data)
+        state.nextExpectedSegment = segmentIndex + 1
+        splitResourceAssemblies[originalHash] = state
+    }
+
+    /// Append the final split segment and return the full assembled plaintext.
+    func completeSplitAssembly(
+        originalHash: Data,
+        segmentIndex: Int,
+        finalSegment: Data,
+        totalSegments: Int
+    ) -> Data? {
+        guard segmentIndex == totalSegments else { return nil }
+        if totalSegments == 1 { return finalSegment }
+        guard var state = splitResourceAssemblies[originalHash],
+              state.nextExpectedSegment == segmentIndex else { return nil }
+        var full = state.accumulated
+        full.append(finalSegment)
+        splitResourceAssemblies.removeValue(forKey: originalHash)
+        return full
     }
 
     // MARK: - Activity Tracking

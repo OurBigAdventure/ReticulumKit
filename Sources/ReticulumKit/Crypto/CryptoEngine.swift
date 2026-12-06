@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// CryptoEngine.swift — Stateless facade over CryptoKit + CommonCrypto
+// CryptoEngine.swift — Stateless facade over Crypto / CryptoExtras (+ CommonCrypto on Apple)
 //
 // Internal API: consumers use higher-level types (Identity, Token).
 // Tests access via @testable import ReticulumKit.
@@ -7,8 +7,15 @@
 // SECURITY: This module must NEVER log raw key material or plaintext.
 
 import Foundation
-import CryptoKit
+import Crypto
+import CryptoExtras
+import CMonocypher
+#if canImport(CommonCrypto)
 import CommonCrypto
+#endif
+#if canImport(Security)
+import Security
+#endif
 
 internal enum CryptoEngine {
 
@@ -34,8 +41,9 @@ internal enum CryptoEngine {
     ///   - key: 16-byte (AES-128) or 32-byte (AES-256) encryption key.
     ///   - iv: 16-byte initialization vector. Must be unique per encryption.
     /// - Returns: Encrypted ciphertext including PKCS7 padding.
-    /// - Throws: `ReticulumError.encryptionFailed` if CCCrypt fails.
+    /// - Throws: `ReticulumError.encryptionFailed` if encryption fails.
     static func aesCBCEncrypt(_ plaintext: Data, key: Data, iv: Data) throws -> Data {
+        #if canImport(CommonCrypto)
         let bufferSize = plaintext.count + kCCBlockSizeAES128
         var buffer = Data(count: bufferSize)
         var bytesEncrypted = 0
@@ -63,6 +71,15 @@ internal enum CryptoEngine {
             throw ReticulumError.encryptionFailed(status: status)
         }
         return buffer.prefix(bytesEncrypted)
+        #else
+        do {
+            let symmetric = SymmetricKey(data: key)
+            let cbcIV = try AES._CBC.IV(ivBytes: iv)
+            return try AES._CBC.encrypt(plaintext, using: symmetric, iv: cbcIV)
+        } catch {
+            throw ReticulumError.encryptionFailed(status: -1)
+        }
+        #endif
     }
 
     /// AES-CBC decrypt. Returns plaintext with PKCS7 padding removed.
@@ -72,8 +89,9 @@ internal enum CryptoEngine {
     ///   - key: 16-byte (AES-128) or 32-byte (AES-256) decryption key.
     ///   - iv: 16-byte initialization vector used during encryption.
     /// - Returns: Decrypted plaintext.
-    /// - Throws: `ReticulumError.decryptionFailed` if CCCrypt fails.
+    /// - Throws: `ReticulumError.decryptionFailed` if decryption fails.
     static func aesCBCDecrypt(_ ciphertext: Data, key: Data, iv: Data) throws -> Data {
+        #if canImport(CommonCrypto)
         let bufferSize = ciphertext.count + kCCBlockSizeAES128
         var buffer = Data(count: bufferSize)
         var bytesDecrypted = 0
@@ -101,6 +119,15 @@ internal enum CryptoEngine {
             throw ReticulumError.decryptionFailed(status: status)
         }
         return buffer.prefix(bytesDecrypted)
+        #else
+        do {
+            let symmetric = SymmetricKey(data: key)
+            let cbcIV = try AES._CBC.IV(ivBytes: iv)
+            return try AES._CBC.decrypt(ciphertext, using: symmetric, iv: cbcIV)
+        } catch {
+            throw ReticulumError.decryptionFailed(status: -1)
+        }
+        #endif
     }
 
     // MARK: - HMAC
@@ -144,8 +171,34 @@ internal enum CryptoEngine {
     // MARK: - Ed25519
 
     /// Sign data with Ed25519 private key. Returns 64-byte signature.
+    ///
+    /// Apple CryptoKit uses hedged (randomized) Ed25519. Packet proofs still
+    /// verify, but Python IFAC re-signs and compares a signature suffix, which
+    /// requires RFC 8032 deterministic signatures — use `signRFC8032`.
     static func sign(_ message: Data, with privateKey: Curve25519.Signing.PrivateKey) throws -> Data {
         try privateKey.signature(for: message)
+    }
+
+    /// RFC 8032 Ed25519 sign (PyNaCl / Python RNS). Deterministic.
+    ///
+    /// - Parameters:
+    ///   - message: Message bytes.
+    ///   - seed: 32-byte Ed25519 seed (`Signing.PrivateKey.rawRepresentation`).
+    static func signRFC8032(_ message: Data, seed: Data) throws -> Data {
+        guard seed.count == 32 else {
+            throw ReticulumError.invalidKeySize(seed.count)
+        }
+        var secretKey = [UInt8](repeating: 0, count: 64)
+        var publicKey = [UInt8](repeating: 0, count: 32)
+        var seedBytes = [UInt8](seed)
+        crypto_ed25519_key_pair(&secretKey, &publicKey, &seedBytes)
+        var signature = [UInt8](repeating: 0, count: 64)
+        message.withUnsafeBytes { rawBuffer in
+            let ptr = rawBuffer.bindMemory(to: UInt8.self).baseAddress
+            crypto_ed25519_sign(&signature, secretKey, ptr, message.count)
+        }
+        for i in secretKey.indices { secretKey[i] = 0 }
+        return Data(signature)
     }
 
     /// Verify Ed25519 signature against a public key.
@@ -165,19 +218,30 @@ internal enum CryptoEngine {
 
     // MARK: - Random
 
-    /// Generate cryptographically secure random bytes using SecRandomCopyBytes.
+    /// Generate cryptographically secure random bytes.
     ///
     /// - Parameter count: Number of random bytes to generate.
     /// - Returns: Data containing `count` random bytes.
     /// - Throws: `ReticulumError.randomGenerationFailed` if the system RNG fails.
     static func randomBytes(count: Int) throws -> Data {
         var bytes = Data(count: count)
+        #if canImport(Security)
         let status = bytes.withUnsafeMutableBytes {
             SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!)
         }
         guard status == errSecSuccess else {
             throw ReticulumError.randomGenerationFailed
         }
+        #else
+        // Linux / non-Apple: SystemRandomNumberGenerator is CSPRNG-backed.
+        var rng = SystemRandomNumberGenerator()
+        bytes.withUnsafeMutableBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<count {
+                base[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
+        #endif
         return bytes
     }
 }

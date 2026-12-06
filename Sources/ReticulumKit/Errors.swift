@@ -19,7 +19,7 @@ public enum ReticulumError: Error, Sendable {
     case invalidPacketType
     case invalidDestinationType
     case invalidPropagationType
-    case keychainStoreFailed(status: OSStatus)
+    case keychainStoreFailed(status: Int32)
     case missingTransportId
     case unexpectedTransportId
     case invalidPacketContext(UInt8)
@@ -28,4 +28,7 @@ public enum ReticulumError: Error, Sendable {
     case linkInvalidProof(String)
     case linkRequestTooShort(Int)
     case linkNoToken
+    case resourceFailed(String)
+    case resourceRejected
+    case channelMessageTooLarge(Int)
 }

@@ -123,6 +123,10 @@ struct PacketHashableTests {
         // The signalling bytes (0xAA, 0xBB, 0xCC) should NOT be present
         let lastThree = Data([hashable[hashable.count - 3], hashable[hashable.count - 2], hashable[hashable.count - 1]])
         #expect(lastThree == Data(repeating: 0xEE, count: 3), "Last bytes should be payload, not signalling")
+
+        // Python get_hashable_part / getTruncatedHash keep the signalling bytes.
+        let untrimmed = Packet.dataPacketHashablePart(raw: raw, headerType: .type1)
+        #expect(untrimmed.count == hashable.count + 3)
     }
 
     @Test("hashablePart type2 with signalling trims correctly")
@@ -150,5 +154,29 @@ struct PacketHashableTests {
         // Hashable: masked_flags(1) + destHash(16) + context(1) + 64 bytes payload = 82
         // Transport ID is skipped
         #expect(hashable.count == 82)
+    }
+
+    @Test("truncatedPacketHash uses untrimmed hashable part, not ciphertext alone")
+    func truncatedPacketHashForLinkRequest() throws {
+        let destHash = try TruncatedHash(Data(repeating: 0x11, count: 16))
+        let header = PacketHeader(
+            headerType: .type1,
+            propagationType: .broadcast,
+            destinationType: .link,
+            packetType: .data,
+            hops: 1
+        )
+        let ciphertext = Data(repeating: 0x5A, count: 200)
+        let packet = Packet(
+            header: header,
+            destinationHash: destHash,
+            context: .request,
+            data: ciphertext
+        )
+        let raw = try packet.pack()
+        let expected = CryptoEngine.truncatedHash(Packet.dataPacketHashablePart(raw: raw, headerType: .type1))
+        #expect(Packet.truncatedPacketHash(raw: raw, headerType: .type1) == expected)
+        #expect(try packet.truncatedHash() == expected)
+        #expect(expected != CryptoEngine.truncatedHash(ciphertext))
     }
 }

@@ -1,40 +1,34 @@
 // SPDX-License-Identifier: MIT
-// TCPInterface.swift — TCP client interface using NWConnection
+// TCPInterface.swift — TCP client interface (Network.framework on Apple, POSIX on Linux)
 
 import Foundation
-import Network
 import Logging
+#if canImport(Network)
+import Network
+#endif
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// TCP client interface for connecting to Reticulum transport nodes.
 ///
-/// Uses Network.framework `NWConnection` for TCP transport with HDLC framing.
-/// Automatically reconnects on connection failure with exponential backoff
-/// (5s base, 2x multiplier, 60s cap — T-02-03 mitigation).
-/// Handles iOS app lifecycle (background/foreground) transitions.
+/// Uses Network.framework `NWConnection` on Apple platforms, or POSIX sockets on Linux,
+/// with HDLC framing and exponential reconnect backoff (5s base, 2x, 60s cap).
 ///
 /// Logging policy (T-02-04): Only connection state transitions and packet sizes
 /// are logged at info level. Raw packet bytes are never logged at default level.
 public actor TCPInterface: NetworkInterface {
 
-    // MARK: - Public properties (nonisolated for cross-actor access)
-
-    /// Unique identifier in format "tcp-{host}:{port}"
     public nonisolated let interfaceId: String
-
-    /// Nominal bitrate in bits/second (default 10 Mbps for TCP)
     public nonisolated let bitrate: Int
-
-    /// Stream of incoming deframed packets
     public nonisolated let incomingPackets: AsyncStream<Data>
 
-    /// Whether the connection is currently ready
     public var isOnline: Bool { _isOnline }
-
-    // MARK: - Private state
 
     private let host: String
     private let port: UInt16
-    private var connection: NWConnection?
     private var deframer = HDLCDeframer()
     private var _isOnline = false
     private var packetContinuation: AsyncStream<Data>.Continuation?
@@ -42,17 +36,16 @@ public actor TCPInterface: NetworkInterface {
     private var shouldReconnect = true
     private let logger = Logger(label: "ReticulumKit.TCPInterface")
 
+    #if canImport(Network)
+    private var connection: NWConnection?
+    #else
+    private var socketFD: Int32 = -1
+    private var readTask: Task<Void, Never>?
+    #endif
+
     private static let maxReconnectDelay: TimeInterval = 60.0
     private static let baseReconnectDelay: TimeInterval = 5.0
 
-    // MARK: - Init
-
-    /// Create a TCP interface targeting the given host and port.
-    ///
-    /// - Parameters:
-    ///   - host: Remote hostname or IP address
-    ///   - port: Remote TCP port
-    ///   - bitrate: Nominal bitrate in bits/second (default 10 Mbps)
     public init(host: String, port: UInt16, bitrate: Int = 10_000_000) {
         self.host = host
         self.port = port
@@ -64,34 +57,46 @@ public actor TCPInterface: NetworkInterface {
         self.packetContinuation = continuation
     }
 
-    // MARK: - Lifecycle
-
-    /// Connect to the remote transport node and begin receiving packets.
     public func start() async throws {
         shouldReconnect = true
         createAndStartConnection()
     }
 
-    /// Disconnect and stop all activity. Does not auto-reconnect after stop.
     public func stop() async {
         shouldReconnect = false
         _isOnline = false
+        #if canImport(Network)
         connection?.cancel()
         connection = nil
+        #else
+        readTask?.cancel()
+        readTask = nil
+        if socketFD >= 0 {
+            close(socketFD)
+            socketFD = -1
+        }
+        #endif
         packetContinuation?.finish()
         packetContinuation = nil
         logger.info("Stopped interface \(self.interfaceId)")
     }
 
-    /// Cancel connection on iOS background entry. Will reconnect on foreground.
     public func onBackground() async {
         _isOnline = false
+        #if canImport(Network)
         connection?.cancel()
         connection = nil
+        #else
+        readTask?.cancel()
+        readTask = nil
+        if socketFD >= 0 {
+            close(socketFD)
+            socketFD = -1
+        }
+        #endif
         logger.info("Background: cancelled connection for \(self.interfaceId)")
     }
 
-    /// Reconnect after iOS foreground return.
     public func onForeground() async {
         if shouldReconnect && !_isOnline {
             logger.info("Foreground: reconnecting \(self.interfaceId)")
@@ -99,62 +104,61 @@ public actor TCPInterface: NetworkInterface {
         }
     }
 
-    // MARK: - Send
-
-    /// Send raw packet data over TCP with HDLC framing.
-    ///
-    /// - Parameter data: Raw packet bytes to frame and send
-    /// - Throws: `ReticulumError.interfaceOffline` if not connected
     public func send(_ data: Data) async throws {
-        guard _isOnline, let connection = connection else {
-            throw ReticulumError.interfaceOffline
-        }
+        guard _isOnline else { throw ReticulumError.interfaceOffline }
         let framed = HDLC.frame(data)
+        #if canImport(Network)
+        guard let connection else { throw ReticulumError.interfaceOffline }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: framed, completion: .contentProcessed { error in
-                if let error = error {
+                if let error {
                     continuation.resume(throwing: error)
                 } else {
                     continuation.resume()
                 }
             })
         }
-        // T-02-04: Log packet size only, never raw bytes
+        #else
+        guard socketFD >= 0 else { throw ReticulumError.interfaceOffline }
+        try framed.withUnsafeBytes { raw in
+            var sent = 0
+            let total = raw.count
+            let base = raw.bindMemory(to: UInt8.self).baseAddress!
+            while sent < total {
+                let n = Glibc.write(socketFD, base.advanced(by: sent), total - sent)
+                if n < 0 {
+                    throw ReticulumError.interfaceOffline
+                }
+                sent += Int(n)
+            }
+        }
+        #endif
         logger.debug("Sent \(data.count) bytes on \(self.interfaceId)")
     }
 
-    // MARK: - Reconnect delay (public static for testability)
-
-    /// Calculate reconnect delay with exponential backoff.
-    ///
-    /// - Parameters:
-    ///   - attempt: Zero-based attempt number
-    ///   - base: Base delay in seconds (default 5.0)
-    ///   - max: Maximum delay cap in seconds (default 60.0)
-    /// - Returns: Delay in seconds: min(base * 2^attempt, max)
     public static func reconnectDelay(
         attempt: Int,
         base: TimeInterval = 5.0,
         max: TimeInterval = 60.0
     ) -> TimeInterval {
-        return Swift.min(base * pow(2.0, Double(attempt)), max)
+        Swift.min(base * pow(2.0, Double(attempt)), max)
     }
 
-    // MARK: - Private helpers
+    // MARK: - Connect
 
-    /// Create a new NWConnection and start it on a background queue.
     private func createAndStartConnection() {
+        #if canImport(Network)
         let nwHost = NWEndpoint.Host(host)
         let nwPort = NWEndpoint.Port(rawValue: port)!
         let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
 
         conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
+            guard let self else { return }
             switch state {
             case .ready:
                 Task { await self.handleReady() }
             case .failed(let error):
-                Task { await self.handleFailed(error) }
+                Task { await self.handleFailed(error.localizedDescription) }
             case .waiting:
                 Task { await self.handleWaiting() }
             case .cancelled:
@@ -167,9 +171,12 @@ public actor TCPInterface: NetworkInterface {
         self.connection = conn
         conn.start(queue: DispatchQueue(label: "ReticulumKit.TCPInterface.\(interfaceId)"))
         logger.info("Connecting \(self.interfaceId)")
+        #else
+        Task { await self.posixConnect() }
+        #endif
     }
 
-    /// Handle connection ready state — begin read loop.
+    #if canImport(Network)
     private func handleReady() {
         _isOnline = true
         reconnectAttempts = 0
@@ -178,46 +185,40 @@ public actor TCPInterface: NetworkInterface {
         startReadLoop()
     }
 
-    /// Handle connection failure — schedule reconnect.
-    private func handleFailed(_ error: NWError) {
+    private func handleFailed(_ message: String) {
         _isOnline = false
         connection?.cancel()
         connection = nil
-        logger.warning("Connection failed for \(self.interfaceId): \(error.localizedDescription)")
+        logger.warning("Connection failed for \(self.interfaceId): \(message)")
         scheduleReconnect()
     }
 
-    /// Handle waiting state (network unavailable).
     private func handleWaiting() {
         _isOnline = false
         logger.info("Waiting for network on \(self.interfaceId)")
     }
 
-    /// Begin reading from the connection in a loop.
     private func startReadLoop() {
-        guard let connection = connection else { return }
+        guard let connection else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] content, _, isComplete, error in
-            guard let self = self else { return }
+            guard let self else { return }
             Task { await self.handleReceive(content: content, isComplete: isComplete, error: error) }
         }
     }
 
-    /// Process received TCP data through the HDLC deframer.
     private func handleReceive(content: Data?, isComplete: Bool, error: NWError?) {
         if let data = content, !data.isEmpty {
             let packets = deframer.feed(data)
             for packet in packets {
-                // T-02-04: Log packet size only
                 logger.debug("Received \(packet.count) bytes on \(self.interfaceId)")
                 packetContinuation?.yield(packet)
             }
         }
 
         if isComplete || error != nil {
-            // Connection closed or errored
             _isOnline = false
-            if error != nil {
-                logger.warning("Read error on \(self.interfaceId): \(error!.localizedDescription)")
+            if let error {
+                logger.warning("Read error on \(self.interfaceId): \(error.localizedDescription)")
             } else {
                 logger.info("Connection closed on \(self.interfaceId)")
             }
@@ -227,11 +228,92 @@ public actor TCPInterface: NetworkInterface {
             return
         }
 
-        // Continue reading
         startReadLoop()
     }
+    #else
+    private func posixConnect() async {
+        logger.info("Connecting \(self.interfaceId)")
+        if socketFD >= 0 {
+            close(socketFD)
+            socketFD = -1
+        }
 
-    /// Schedule a reconnect attempt with exponential backoff (T-02-03).
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        #if canImport(Darwin)
+        hints.ai_socktype = SOCK_STREAM
+        #else
+        hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+        #endif
+        var result: UnsafeMutablePointer<addrinfo>?
+        let portStr = String(port)
+        let rc = getaddrinfo(host, portStr, &hints, &result)
+        guard rc == 0, let first = result else {
+            logger.warning("DNS failed for \(self.interfaceId)")
+            scheduleReconnect()
+            return
+        }
+        defer { freeaddrinfo(first) }
+
+        var connectedFD: Int32 = -1
+        var ptr: UnsafeMutablePointer<addrinfo>? = first
+        while let info = ptr {
+            defer { ptr = info.pointee.ai_next }
+            let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            guard fd >= 0 else { continue }
+            let ok = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0
+            if ok {
+                connectedFD = fd
+                break
+            }
+            close(fd)
+        }
+
+        guard connectedFD >= 0 else {
+            logger.warning("Connect failed for \(self.interfaceId)")
+            scheduleReconnect()
+            return
+        }
+
+        socketFD = connectedFD
+        _isOnline = true
+        reconnectAttempts = 0
+        deframer = HDLCDeframer()
+        logger.info("Connected \(self.interfaceId)")
+        readTask?.cancel()
+        readTask = Task { await self.posixReadLoop() }
+    }
+
+    private func posixReadLoop() async {
+        while !Task.isCancelled, shouldReconnect, socketFD >= 0 {
+            let fd = socketFD
+            let data: Data? = await Task.detached(priority: .utility) {
+                var buffer = [UInt8](repeating: 0, count: 16384)
+                let n = Glibc.read(fd, &buffer, buffer.count)
+                if n <= 0 { return nil as Data? }
+                return Data(buffer.prefix(Int(n)))
+            }.value
+
+            guard let data else {
+                _isOnline = false
+                if socketFD >= 0 {
+                    close(socketFD)
+                    socketFD = -1
+                }
+                logger.info("Connection closed on \(self.interfaceId)")
+                scheduleReconnect()
+                return
+            }
+
+            let packets = deframer.feed(data)
+            for packet in packets {
+                logger.debug("Received \(packet.count) bytes on \(self.interfaceId)")
+                packetContinuation?.yield(packet)
+            }
+        }
+    }
+    #endif
+
     private func scheduleReconnect() {
         guard shouldReconnect else { return }
         let delay = Self.reconnectDelay(
@@ -248,7 +330,6 @@ public actor TCPInterface: NetworkInterface {
         }
     }
 
-    /// Attempt reconnection if still desired and offline.
     private func attemptReconnect() {
         guard shouldReconnect && !_isOnline else { return }
         createAndStartConnection()

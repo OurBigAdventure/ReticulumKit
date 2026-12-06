@@ -91,6 +91,18 @@ struct IdentityTests {
         #expect(identity.verify(signature: signature, for: message) == true)
     }
 
+    @Test("RFC 8032 Ed25519 is deterministic and verifies with CryptoKit")
+    func rfc8032Deterministic() throws {
+        let identity = Identity()
+        let message = Data("ifac-compat".utf8)
+        let seed = Data(identity.signingPrivateKey.rawRepresentation)
+        let a = try CryptoEngine.signRFC8032(message, seed: seed)
+        let b = try CryptoEngine.signRFC8032(message, seed: seed)
+        #expect(a == b)
+        #expect(a.count == IdentityConstants.sigLength)
+        #expect(identity.verify(signature: a, for: message) == true)
+    }
+
     @Test("Identity.verify rejects tampered message")
     func verifyRejectsTampered() throws {
         let identity = Identity()
@@ -137,6 +149,24 @@ struct IdentityTests {
         // Both must still decrypt back to the same plaintext.
         #expect(try bob.decrypt(ciphertext: c1) == plaintext)
         #expect(try bob.decrypt(ciphertext: c2) == plaintext)
+    }
+
+    @Test("Encrypt with a ratchet public key is not decryptable with the static identity")
+    func encryptWithRatchetDiffersFromStatic() throws {
+        let alice = Identity()
+        let bob = Identity()
+        let ratchet = Curve25519.KeyAgreement.PrivateKey()
+        let plaintext = Data("ratchet".utf8)
+        let withRatchet = try alice.encrypt(
+            plaintext: plaintext,
+            for: bob,
+            ratchetPublicKey: Data(ratchet.publicKey.rawRepresentation)
+        )
+        #expect(throws: (any Error).self) {
+            try bob.decrypt(ciphertext: withRatchet)
+        }
+        let staticCipher = try alice.encrypt(plaintext: plaintext, for: bob)
+        #expect(try bob.decrypt(ciphertext: staticCipher) == plaintext)
     }
 
     @Test("Identity decrypt rejects tampered ciphertext via HMAC")

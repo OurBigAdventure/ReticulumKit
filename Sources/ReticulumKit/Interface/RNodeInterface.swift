@@ -1,3 +1,4 @@
+#if canImport(CoreBluetooth)
 // SPDX-License-Identifier: MIT
 // RNodeInterface.swift — BLE interface actor for RNode LoRa radio connectivity
 //
@@ -720,3 +721,5 @@ public actor RNodeInterface: NetworkInterface {
         // didFailToConnect handlers via `scheduleReconnect()` (with backoff).
     }
 }
+
+#endif

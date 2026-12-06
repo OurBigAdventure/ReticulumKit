@@ -3,7 +3,10 @@
 //
 // SECURITY: Uses kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly to prevent
 // key access before first device unlock. No iCloud sync (kSecAttrSynchronizable not set).
+//
+// Not available on Linux — NomadSearch and other servers use file-based identity storage.
 
+#if canImport(Security)
 import Foundation
 import Security
 
@@ -30,7 +33,7 @@ public enum KeychainStorage {
 
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else {
-            throw ReticulumError.keychainStoreFailed(status: status)
+            throw ReticulumError.keychainStoreFailed(status: Int32(status))
         }
     }
 
@@ -65,3 +68,4 @@ public enum KeychainStorage {
         SecItemDelete(query as CFDictionary)
     }
 }
+#endif

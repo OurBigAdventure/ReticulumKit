@@ -1,3 +1,4 @@
+#if canImport(Security)
 // SPDX-License-Identifier: MIT
 // KeychainStorageTests.swift — Keychain persistence tests
 //
@@ -64,3 +65,5 @@ struct KeychainStorageTests {
         #expect(loaded == keyData2)
     }
 }
+
+#endif

@@ -5,7 +5,7 @@
 // SECURITY: HMAC is ALWAYS verified BEFORE decryption to prevent padding oracle attacks.
 
 import Foundation
-import CryptoKit
+import Crypto
 
 public struct Token: Sendable {
     private let signingKey: Data

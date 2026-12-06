@@ -1,3 +1,4 @@
+#if canImport(CoreBluetooth)
 // SPDX-License-Identifier: MIT
 // RNodeInterfaceTests.swift — RNodeInterface lifecycle tests with mock BLE
 
@@ -259,3 +260,5 @@ struct RNodeInterfaceTests {
         await rnode.stop()
     }
 }
+
+#endif
